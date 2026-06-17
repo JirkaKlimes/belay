@@ -1,0 +1,39 @@
+# belay anchor.toml — sandbox configuration for a coding agent.
+#
+# Default-deny: the agent gets nothing it isn't whitelisted for. Paths
+# support $VAR / $HOME / ~ expansion and glob patterns (e.g., "**/.env"),
+# and resolve relative to this file. Run `belay doctor` to validate.
+
+[harness]
+command = "claude"
+
+[base]
+# One of: "none", "fhs", "nixos".
+preset = "fhs"
+
+[dirs]
+# Read-only binds. If your harness binary lives outside the preset's
+# default paths, list its install dir here. E.g.:
+#   "$HOME/.local/share/pnpm"   (pnpm global)
+#   "$HOME/.npm-global"         (npm global)
+#   "/opt/homebrew"             (Homebrew)
+ro = []
+# Read-write binds. The repo itself is here by default.
+rw = [".", "$HOME/.claude", "$HOME/.claude.json"]
+# Mask host paths (dir → tmpfs, file → empty). Glob patterns expand at
+# load; patterns that match nothing are silently empty.
+hide = ["**/.env"]
+
+[devices]
+# Extra /dev nodes. A minimal /dev is always present.
+allow = []
+
+[net]
+# false → no network namespace; true → share the host's network.
+enabled = true
+
+[env]
+# Pull these through from the launching shell if set.
+pass = ["HOME", "USER", "TERM", "LANG", "PATH"]
+# Explicit values to set inside the sandbox.
+set = { BELAY_SANDBOX = "1" }
