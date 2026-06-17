@@ -1,6 +1,6 @@
 [package]
 name = "belay"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Default-deny bubblewrap launcher for coding agents."
 repository = "https://github.com/JirkaKlimes/belay"

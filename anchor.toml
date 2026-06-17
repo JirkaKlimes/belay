@@ -22,7 +22,7 @@ ro = []
 rw = [".", "$HOME/.claude", "$HOME/.claude.json"]
 # Mask host paths (dir → tmpfs, file → empty). Glob patterns expand at
 # load; patterns that match nothing are silently empty.
-hide = ["**/.env"]
+hide = ["**/.env", "anchor.toml"]
 
 [devices]
 # Extra /dev nodes. A minimal /dev is always present.
