@@ -1,15 +1,15 @@
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
-use anyhow::{Result, bail};
 use owo_colors::{OwoColorize, Stream, Style};
 use tabled::settings::{Padding, Remove, Style as TableStyle, object::Rows};
 use tabled::{Table, Tabled};
 
 use crate::cli::DoctorArgs;
-use crate::config::{Config, DEFAULT_FILENAME};
+use crate::config::Config;
+use crate::error::{Error, Result};
 
 pub fn run(args: &DoctorArgs) -> Result<()> {
     let mut reports: Vec<Report> = Vec::new();
@@ -17,6 +17,7 @@ pub fn run(args: &DoctorArgs) -> Result<()> {
     let bwrap = check_bwrap();
     let bwrap_ok = bwrap.is_ok();
     reports.push(bwrap);
+    reports.push(check_nixos());
     reports.push(check_userns_sysctl());
     reports.push(if bwrap_ok {
         check_userns_live()
@@ -24,9 +25,23 @@ pub fn run(args: &DoctorArgs) -> Result<()> {
         Report::skip("user namespace creation", "bwrap unavailable")
     });
 
-    if let Some(config) = check_config(args.config.as_deref(), &mut reports) {
-        reports.push(check_harness_command(&config.harness.command));
+    if let Some(config) = check_config(args, &mut reports) {
+        if let Some(harness) = &config.harness {
+            reports.push(check_harness_command(&harness.command));
+            reports.push(check_harness_writable(&config, &harness.command));
+        } else {
+            reports.push(Report::skip(
+                "harness command",
+                "not set here; comes from your user config or --harness",
+            ));
+        }
         reports.push(check_configured_paths(&config));
+        reports.push(check_agent_sockets(&config));
+        reports.push(check_run_bind(&config));
+        if config.containers.enabled {
+            reports.push(check_subid_range());
+            reports.push(check_newuidmap());
+        }
     }
 
     let table = Table::new(reports.iter().map(Row::from))
@@ -40,7 +55,7 @@ pub fn run(args: &DoctorArgs) -> Result<()> {
 
     let failed = reports.iter().filter(|r| r.is_fail()).count();
     if failed > 0 {
-        bail!("{failed} check(s) failed");
+        return Err(Error::ChecksFailed { count: failed });
     }
     Ok(())
 }
@@ -148,6 +163,21 @@ fn check_bwrap() -> Report {
     }
 }
 
+/// belay binds a NixOS system's paths. Elsewhere the jail comes up with no
+/// libc and the failure surfaces as an unhelpful exec error.
+fn check_nixos() -> Report {
+    const NAME: &str = "NixOS host";
+    if Path::new("/run/current-system/sw/bin").is_dir() {
+        Report::ok(NAME, "/run/current-system present")
+    } else {
+        Report::fail(
+            NAME,
+            "this does not look like NixOS; belay binds /nix/store and \
+             /run/current-system, which other distributions do not have",
+        )
+    }
+}
+
 fn check_userns_sysctl() -> Report {
     const SYSCTL: &str = "/proc/sys/kernel/unprivileged_userns_clone";
     const NAME: &str = "unprivileged user namespaces";
@@ -194,12 +224,10 @@ fn check_userns_live() -> Report {
     }
 }
 
-fn check_config(cli_path: Option<&Path>, reports: &mut Vec<Report>) -> Option<Config> {
+fn check_config(args: &DoctorArgs, reports: &mut Vec<Report>) -> Option<Config> {
     const NAME: &str = "config";
-    let (path, explicit) = match cli_path {
-        Some(p) => (p.to_path_buf(), true),
-        None => (PathBuf::from(DEFAULT_FILENAME), false),
-    };
+    let explicit = args.config.is_some() || args.profile.is_some();
+    let path = crate::config::locate(args.config.as_deref(), args.profile.as_deref());
 
     if !path.exists() {
         let message = format!("{} not found", path.display());
@@ -215,7 +243,7 @@ fn check_config(cli_path: Option<&Path>, reports: &mut Vec<Report>) -> Option<Co
         Ok(cfg) => {
             let where_ = path.canonicalize().unwrap_or(path).display().to_string();
             let net = if cfg.net.enabled { "on" } else { "off" };
-            let detail = format!("{where_} (preset={}, net={net})", cfg.base.preset.as_str());
+            let detail = format!("{where_} (net={net})");
             reports.push(Report::ok(NAME, detail));
             Some(cfg)
         }
@@ -231,6 +259,115 @@ fn check_harness_command(command: &str) -> Report {
     match which::which(command) {
         Ok(path) => Report::ok(NAME, path.display().to_string()),
         Err(_) => Report::fail(NAME, format!("`{command}` not on host PATH")),
+    }
+}
+
+/// A harness that can rewrite its own binary owns every later launch, jail or
+/// not. The write survives the sandbox because the binary does.
+fn check_harness_writable(cfg: &Config, command: &str) -> Report {
+    const NAME: &str = "harness binary";
+    let Ok(harness) = which::which(command) else {
+        return Report::skip(NAME, "harness not resolvable");
+    };
+    // Config paths are canonicalized at load; PATH lookups are not, and on
+    // NixOS both sides are usually symlinks into the store.
+    let harness = harness.canonicalize().unwrap_or(harness);
+    match cfg.dirs.rw.iter().find(|w| {
+        let w = w.canonicalize().unwrap_or_else(|_| (*w).clone());
+        harness.starts_with(&w)
+    }) {
+        Some(w) => Report::fail(
+            NAME,
+            format!(
+                "{} is inside the writable bind {}; the harness could rewrite \
+                 itself for the next launch. Bind it read-only instead",
+                harness.display(),
+                w.display()
+            ),
+        ),
+        None => Report::ok(NAME, format!("{} is not writable inside", harness.display())),
+    }
+}
+
+/// An agent socket signs and authenticates for whoever can reach it, so hiding
+/// the key files buys nothing once the socket is passed through.
+fn check_agent_sockets(cfg: &Config) -> Report {
+    const NAME: &str = "agent sockets";
+    const RISKY: [&str; 3] = ["SSH_AUTH_SOCK", "GPG_AGENT_INFO", "GNUPGHOME"];
+    let passed: Vec<&str> = RISKY
+        .iter()
+        .copied()
+        .filter(|v| cfg.env.pass.iter().any(|p| p == v))
+        .collect();
+    if passed.is_empty() {
+        Report::ok(NAME, "none passed through")
+    } else {
+        Report::warn(
+            NAME,
+            format!(
+                "env.pass carries {}; the harness can sign and authenticate as you \
+                 however well the key files are hidden",
+                passed.join(", ")
+            ),
+        )
+    }
+}
+
+/// /run holds decrypted secrets, the session bus and the compositor socket.
+fn check_run_bind(cfg: &Config) -> Report {
+    const NAME: &str = "/run exposure";
+    let run = Path::new("/run");
+    let bound = cfg.dirs.ro.iter().chain(&cfg.dirs.rw).any(|p| p == run);
+    if !bound {
+        return Report::ok(NAME, "not bound wholesale");
+    }
+    let secrets = Path::new("/run/secrets");
+    let detail = if secrets.exists() {
+        "/run is bound wholesale and /run/secrets exists: decrypted secrets are readable inside"
+    } else {
+        "/run is bound wholesale: exposes the session bus and compositor sockets"
+    };
+    Report::fail(NAME, detail)
+}
+
+/// Without a range the jail maps one uid and images cannot switch users.
+fn check_subid_range() -> Report {
+    const NAME: &str = "subuid range";
+    let user = std::env::var("USER").unwrap_or_default();
+    for file in ["/etc/subuid", "/etc/subgid"] {
+        let Ok(text) = fs::read_to_string(file) else {
+            return Report::fail(NAME, format!("cannot read {file}"));
+        };
+        if !text.lines().any(|l| l.starts_with(&format!("{user}:"))) {
+            return Report::fail(
+                NAME,
+                format!(
+                    "no entry for {user} in {file}. On NixOS set \
+                     users.users.{user}.autoSubUidGidRange = true"
+                ),
+            );
+        }
+    }
+    Report::ok(NAME, format!("{user} has ranges in /etc/subuid and /etc/subgid"))
+}
+
+/// The range is mapped by the setuid helper before the jail exists.
+fn check_newuidmap() -> Report {
+    const NAME: &str = "newuidmap";
+    let Ok(path) = which::which("newuidmap") else {
+        return Report::fail(NAME, "`newuidmap` not on PATH; install the `shadow` package");
+    };
+    let setuid = fs::metadata(&path).is_ok_and(|m| {
+        use std::os::unix::fs::PermissionsExt;
+        m.permissions().mode() & 0o4000 != 0
+    });
+    if setuid {
+        Report::ok(NAME, format!("{} is setuid", path.display()))
+    } else {
+        Report::fail(
+            NAME,
+            format!("{} is not setuid; it cannot map the range", path.display()),
+        )
     }
 }
 

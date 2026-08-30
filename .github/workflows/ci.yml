@@ -1,0 +1,20 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    # The sandbox tests boot a VM, which needs KVM.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v30
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+      # Builds belay, evaluates the NixOS module, and runs the VM test suite
+      # that asserts the jail's boundary.
+      - run: nix flake check --print-build-logs

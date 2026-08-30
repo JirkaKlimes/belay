@@ -3,26 +3,41 @@
 # Default-deny: the agent gets nothing it isn't whitelisted for. Paths
 # support $VAR / $HOME / ~ expansion and glob patterns (e.g., "**/.env"),
 # and resolve relative to this file. Run `belay doctor` to validate.
-
-[harness]
-command = "claude"
-
-[base]
-# One of: "none", "fhs", "nixos".
-preset = "fhs"
+#
+# This file decides what the sandbox exposes, so belay asks you to approve it
+# on first use and again whenever it changes. See `belay trust`.
+#
+# It describes what the *project* needs. Which agent to run is yours, and
+# contributors do not all run the same one, so `harness.command` belongs in
+# $XDG_CONFIG_HOME/belay/config.toml, not here:
+#
+#   [harness]
+#   command = "claude"
+#   [dirs]
+#   rw = ["$HOME/.claude", "$HOME/.claude.json"]
+#
+# The two are merged: lists are unioned, and this file wins where both set the
+# same single value.
 
 [dirs]
-# Read-only binds. If your harness binary lives outside the preset's
-# default paths, list its install dir here. E.g.:
+# How to bind the directory belay is launched from: "rw", "ro", or "none".
+# "none" falls back to the directory holding this file.
+cwd = "rw"
+# Read-only binds. /nix/store, /etc and /run/current-system are always
+# mounted, so a harness from the store needs nothing here. One installed
+# outside it does. E.g.:
 #   "$HOME/.local/share/pnpm"   (pnpm global)
 #   "$HOME/.npm-global"         (npm global)
-#   "/opt/homebrew"             (Homebrew)
 ro = []
-# Read-write binds. The repo itself is here by default.
-rw = [".", "$HOME/.claude", "$HOME/.claude.json"]
+# Read-write binds, beyond the launch directory. Anything the project needs
+# built or cached; your agent's own state belongs in your user config.
+rw = []
 # Mask host paths (dir → tmpfs, file → empty). Glob patterns expand at
 # load; patterns that match nothing are silently empty.
-hide = ["**/.env", "anchor.toml"]
+#
+# Note: a project's own .env is usually the agent's working material (compose
+# reads it). Real secrets live outside the jail and are already invisible.
+hide = ["anchor.toml"]
 
 [devices]
 # Extra /dev nodes. A minimal /dev is always present.
@@ -32,8 +47,33 @@ allow = []
 # false → no network namespace; true → share the host's network.
 enabled = true
 
+[containers]
+# Rootless containers (podman, `docker compose`) inside the jail.
+#
+# Off by default because it costs a subuid range and a second user namespace.
+# When on, belay maps your whole /etc/subuid range into the jail so images that
+# switch users work, and the harness gets capabilities in a nested namespace
+# that owns no mounts. Read-only binds stay read-only.
+#
+# Requires: /etc/subuid + /etc/subgid entries, setuid newuidmap, util-linux
+# 2.38+, and a container runtime on PATH inside the jail.
+enabled = false
+
+[tty]
+# "auto" (default), "always", or "never".
+#
+# --new-session blocks TIOCSTI input injection but detaches the controlling
+# terminal, so the harness can no longer query the terminal it draws on. "auto"
+# applies it only when the kernel does not already block TIOCSTI, which Linux
+# 6.2 does by default. It does not affect signals: bwrap delivers no terminal
+# signal to the sandboxed process either way.
+new_session = "auto"
+
 [env]
 # Pull these through from the launching shell if set.
+#
+# Do not add SSH_AUTH_SOCK or GPG_AGENT_INFO: an agent socket signs and
+# authenticates on the harness's behalf however well the key files are hidden.
 pass = ["HOME", "USER", "TERM", "LANG", "PATH"]
 # Explicit values to set inside the sandbox.
 set = { BELAY_SANDBOX = "1" }
